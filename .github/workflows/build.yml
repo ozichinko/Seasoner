@@ -30,7 +30,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Seasoner-VST3-Windows-x64
-          path: build/Seasoner_artefacts/Release/VST3/Seasoner.vst3
+          path: build/Seasoner_artefacts/Release/VST3
 
       - name: Upload Standalone App Artifact
         uses: actions/upload-artifact@v4

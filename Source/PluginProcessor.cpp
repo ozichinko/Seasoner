@@ -134,9 +134,14 @@ void SeasonerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     for (int i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
         buffer.clear (i, 0, buffer.getNumSamples());
 
-    const int numChannels = std::min (totalNumInputChannels, totalNumOutputChannels);
+    const int numChannels = std::min ({
+        totalNumInputChannels,
+        totalNumOutputChannels,
+        buffer.getNumChannels(),
+        selectedBuffer.getNumChannels()
+    });
     const int totalSamples = buffer.getNumSamples();
-    if (numChannels <= 0 || totalSamples <= 0)
+    if (numChannels <= 0 || totalSamples <= 0 || preparedBlockSize <= 0)
         return;
 
     const int seasonIdx    = static_cast<int> (std::lround (seasonParam->load()));

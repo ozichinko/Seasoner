@@ -104,8 +104,6 @@ void SeasonButton::paintButton (juce::Graphics& g, bool shouldDrawButtonAsHighli
 SeasonerAudioProcessorEditor::SeasonerAudioProcessorEditor (SeasonerAudioProcessor& p)
     : AudioProcessorEditor (&p), audioProcessor (p)
 {
-    setSize (330, 500);
-
     for (int i = 0; i < 4; ++i)
     {
         seasonButtons[static_cast<size_t> (i)] = std::make_unique<SeasonButton> (
@@ -129,6 +127,8 @@ SeasonerAudioProcessorEditor::SeasonerAudioProcessorEditor (SeasonerAudioProcess
 
     const int initialSeason = juce::jlimit (0, 3, juce::roundToInt (apvts.getRawParameterValue (SeasonerAudioProcessor::kParamSeason)->load()));
     updateSeasonButtons (initialSeason);
+
+    setSize (330, 500);
 }
 
 SeasonerAudioProcessorEditor::~SeasonerAudioProcessorEditor()
@@ -205,6 +205,10 @@ void SeasonerAudioProcessorEditor::paint (juce::Graphics& g)
 
 void SeasonerAudioProcessorEditor::resized()
 {
+    if (seasonButtons[0] == nullptr || seasonButtons[1] == nullptr
+        || seasonButtons[2] == nullptr || seasonButtons[3] == nullptr)
+        return;
+
     const int w = getWidth();
     const int h = getHeight();
     const int topHeight = juce::roundToInt (static_cast<float> (h) * 0.56f);
