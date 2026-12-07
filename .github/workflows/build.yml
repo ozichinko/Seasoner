@@ -21,7 +21,7 @@ jobs:
           key: juce-9.0.7-${{ runner.os }}
 
       - name: Configure CMake
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -B build -A x64
 
       - name: Build Release (VST3 and Standalone)
         run: cmake --build build --config Release --target Seasoner_VST3 Seasoner_Standalone --parallel
