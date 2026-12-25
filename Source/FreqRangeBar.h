@@ -2,6 +2,8 @@
 
 #include "dsp/SeasonConfig.h"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <algorithm>
+#include <cmath>
 #include <functional>
 
 namespace seasoner

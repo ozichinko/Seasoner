@@ -3,6 +3,7 @@
 #include "SeasonConfig.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 

@@ -3,6 +3,7 @@
 #include "dsp/SeasonConfig.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <array>
+#include <cmath>
 
 namespace seasoner
 {
@@ -290,13 +291,13 @@ private:
         g.drawLine (ux, uy + h * 0.10f, ux - w * 0.04f, y + h * 0.78f, 3.0f);
 
         juce::Path canopy;
-        canopy.addPie (ux - w * 0.18f, uy, w * 0.36f, h * 0.36f,
-                       -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, 0.0f);
+        canopy.addPieSegment (ux - w * 0.18f, uy, w * 0.36f, h * 0.36f,
+                              -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, 0.0f);
         g.setColour (juce::Colour (0xffe84838));
         g.fillPath (canopy);
         g.setColour (juce::Colour (0xffffd54a));
         juce::Path stripe;
-        stripe.addPie (ux - w * 0.18f, uy, w * 0.36f, h * 0.36f, -0.55f, 0.55f, 0.0f);
+        stripe.addPieSegment (ux - w * 0.18f, uy, w * 0.36f, h * 0.36f, -0.55f, 0.55f, 0.0f);
         g.fillPath (stripe);
         g.setColour (juce::Colour (0xff2b2b2b));
         g.strokePath (canopy, juce::PathStrokeType (1.4f));

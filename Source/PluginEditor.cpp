@@ -815,7 +815,6 @@ void SeasonerAudioProcessorEditor::resized()
         return;
 
     const float w = static_cast<float> (getWidth());
-    const float h = static_cast<float> (getHeight());
     const float s = w / static_cast<float> (kBaseWidth);
 
     lookAndFeel.setUiScale (s);
