@@ -5,8 +5,10 @@
 #include "dsp/Saturator.h"
 #include "dsp/SeasonConfig.h"
 #include "dsp/SparkleProcessor.h"
+#include "PresetManager.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <array>
 #include <vector>
 
 class SeasonerAudioProcessor final : public juce::AudioProcessor
@@ -43,13 +45,25 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
+    seasoner::PresetManager& getPresetManager() noexcept { return presetManager; }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
     static constexpr const char* kParamSeason     = "season";
+    static constexpr const char* kParamFilter     = "filter";
     static constexpr const char* kParamBoost      = "boost";
-    static constexpr const char* kParamSaturation = "saturation";
     static constexpr const char* kParamSparkle    = "sparkle";
+    static constexpr const char* kParamSaturation = "saturation";
+    static constexpr const char* kParamSatMode    = "satMode";
+    static constexpr const char* kParamAutoGain   = "autoGain";
+    static constexpr const char* kParamOutputGain = "outputGain";
+
+    static constexpr std::array<const char*, 4> kParamLowHz {{
+        "winterLow", "autumnLow", "springLow", "summerLow"
+    }};
+    static constexpr std::array<const char*, 4> kParamHighHz {{
+        "winterHigh", "autumnHigh", "springHigh", "summerHigh"
+    }};
 
 private:
     struct FixedDelayLine
@@ -105,11 +119,19 @@ private:
     };
 
     juce::AudioProcessorValueTreeState apvts;
+    seasoner::PresetManager presetManager;
 
     std::atomic<float>* seasonParam     = nullptr;
+    std::atomic<float>* filterParam     = nullptr;
     std::atomic<float>* boostParam      = nullptr;
-    std::atomic<float>* saturationParam = nullptr;
     std::atomic<float>* sparkleParam    = nullptr;
+    std::atomic<float>* saturationParam = nullptr;
+    std::atomic<float>* satModeParam    = nullptr;
+    std::atomic<float>* autoGainParam   = nullptr;
+    std::atomic<float>* outputGainParam = nullptr;
+
+    std::array<std::atomic<float>*, 4> lowHzParams {};
+    std::array<std::atomic<float>*, 4> highHzParams {};
 
     seasoner::CrossoverBank crossover;
     seasoner::Saturator saturator;
@@ -124,7 +146,9 @@ private:
     juce::AudioBuffer<float> alignedInputBuffer;
 
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> bandGainDbSmoothed;
-    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outsideGainDbSmoothed;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outsideBoostDbSmoothed;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outsideFilterLinSmoothed;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> wetMixSmoothed;
 
     int preparedBlockSize = 512;
 

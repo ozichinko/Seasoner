@@ -38,6 +38,9 @@ target_sources(Seasoner
         Source/PluginProcessor.h
         Source/PluginEditor.cpp
         Source/PluginEditor.h
+        Source/PresetManager.h
+        Source/SeasonArtwork.h
+        Source/FreqRangeBar.h
         Source/dsp/SeasonConfig.h
         Source/dsp/CrossoverBank.h
         Source/dsp/Saturator.h

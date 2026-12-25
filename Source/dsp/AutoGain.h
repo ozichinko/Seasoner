@@ -9,12 +9,13 @@ namespace seasoner
 {
 
 /**
- * Perceived-loudness Auto Gain matcher.
+ * Perceived-loudness Auto Gain matcher with manual Gain fallback.
  *
- * Uses ITU-R BS.1770 K-weighting on both the time-aligned dry input and the
- * processed output, integrates stereo-linked mean-square power (~350 ms), and
- * smoothly adjusts output gain within +/-12 dB without pumping.
- * Updates freeze below -55 dB so silence and noise floors are never boosted.
+ * - When Auto Gain is ON and processing knobs are active, matches K-weighted
+ *   perceived loudness between time-aligned dry input and processed output
+ *   within +/-12 dB without pumping, gated below -55 dB.
+ * - When all processing knobs are at 0%, target gain is forced to 0.0 dB.
+ * - When Auto Gain is OFF, smoothly applies the manual output Gain (-12 to +12 dB).
  */
 class AutoGain
 {
@@ -27,10 +28,9 @@ public:
 
         updateKWeightingCoeffs (sampleRate);
 
-        // ~350 ms RMS integration window
         rmsAlpha = std::exp (-1.0 / (0.350 * sampleRate));
-        // ~450 ms smooth gain tracking + 12 dB/s slew limit to eliminate pumping
         gainAlpha = std::exp (-1.0 / (0.450 * sampleRate));
+        manualAlpha = std::exp (-1.0 / (0.020 * sampleRate));
         maxSlewPerSample = 12.0 / sampleRate;
 
         reset();
@@ -51,6 +51,8 @@ public:
 
     void processBlock (const juce::AudioBuffer<float>& alignedInput,
                        juce::AudioBuffer<float>& output,
+                       bool autoGainEnabled,
+                       float manualGainDb,
                        bool allControlsZero) noexcept
     {
         const int numSamples = output.getNumSamples();
@@ -64,6 +66,7 @@ public:
             return;
 
         const double invChannels = 1.0 / static_cast<double> (numChannels);
+        const double clampedManualDb = juce::jlimit (-12.0, 12.0, static_cast<double> (manualGainDb));
 
         for (int s = 0; s < numSamples; ++s)
         {
@@ -88,29 +91,34 @@ public:
             powerIn = rmsAlpha * powerIn + (1.0 - rmsAlpha) * instInPower;
             powerOut = rmsAlpha * powerOut + (1.0 - rmsAlpha) * instOutPower;
 
-            if (allControlsZero)
+            if (autoGainEnabled)
             {
-                targetGainDb = 0.0;
+                if (allControlsZero)
+                {
+                    targetGainDb = 0.0;
+                }
+                else
+                {
+                    const double inDb = 10.0 * std::log10 (powerIn + 1.0e-12);
+                    const double outDb = 10.0 * std::log10 (powerOut + 1.0e-12);
+
+                    if (inDb > -55.0 && outDb > -65.0)
+                    {
+                        const double gateWeight = juce::jlimit (0.0, 1.0, (inDb + 55.0) / 10.0);
+                        const double rawDiffDb = juce::jlimit (-12.0, 12.0, inDb - outDb);
+                        targetGainDb = rawDiffDb * gateWeight;
+                    }
+                }
+
+                const double expStep = (1.0 - gainAlpha) * (targetGainDb - currentGainDb);
+                const double limitedStep = juce::jlimit (-maxSlewPerSample, maxSlewPerSample, expStep);
+                currentGainDb = juce::jlimit (-12.0, 12.0, currentGainDb + limitedStep);
             }
             else
             {
-                const double inDb = 10.0 * std::log10 (powerIn + 1.0e-12);
-                const double outDb = 10.0 * std::log10 (powerOut + 1.0e-12);
-
-                // Gate silence/noise floor (-55 dB) so pauses don't pump and noise isn't boosted
-                if (inDb > -55.0 && outDb > -65.0)
-                {
-                    // Gently taper auto-gain authority between -55 dB and -45 dB
-                    const double gateWeight = juce::jlimit (0.0, 1.0, (inDb + 55.0) / 10.0);
-                    const double rawDiffDb = juce::jlimit (-12.0, 12.0, inDb - outDb);
-                    targetGainDb = rawDiffDb * gateWeight;
-                }
+                targetGainDb = clampedManualDb;
+                currentGainDb = manualAlpha * currentGainDb + (1.0 - manualAlpha) * clampedManualDb;
             }
-
-            // Exponential smoothing + hard slew-rate limit for pump-free behavior
-            const double expStep = (1.0 - gainAlpha) * (targetGainDb - currentGainDb);
-            const double limitedStep = juce::jlimit (-maxSlewPerSample, maxSlewPerSample, expStep);
-            currentGainDb = juce::jlimit (-12.0, 12.0, currentGainDb + limitedStep);
 
             const float linearGain = static_cast<float> (std::pow (10.0, currentGainDb * 0.05));
             for (int c = 0; c < numChannels; ++c)
@@ -157,7 +165,6 @@ private:
     {
         constexpr double pi = juce::MathConstants<double>::pi;
 
-        // ITU-R BS.1770 Stage 1: +4 dB high-shelf at ~1682 Hz
         const double f1 = 1681.974450955533;
         const double gDb = 3.999843853973347;
         const double q1 = 0.7071752369554196;
@@ -173,7 +180,6 @@ private:
         shelfCoeffs.a1 = 2.0 * (k1 * k1 - 1.0) / a0_1;
         shelfCoeffs.a2 = (1.0 - k1 / q1 + k1 * k1) / a0_1;
 
-        // ITU-R BS.1770 Stage 2: RLB high-pass at ~38 Hz
         const double f2 = 38.13547087602444;
         const double q2 = 0.5003270373238773;
         const double k2 = std::tan (pi * std::min (f2, 0.45 * fs) / fs);
@@ -200,6 +206,7 @@ private:
 
     double rmsAlpha = 0.9999;
     double gainAlpha = 0.9999;
+    double manualAlpha = 0.999;
     double maxSlewPerSample = 0.0002;
 
     double powerIn = 0.0;

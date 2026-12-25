@@ -3,7 +3,6 @@
 #include "SeasonConfig.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <vector>
 
@@ -11,31 +10,44 @@ namespace seasoner
 {
 
 /**
- * Phase-matched 4th-order Linkwitz-Riley (LR4) crossover network.
+ * Dynamic phase-matched 4th-order Linkwitz-Riley (LR4) band splitter using
+ * Topology-Preserving Transform State Variable Filters (TPT SVF).
  *
- * Splits the signal at 20, 250, 800, 3000, and 15000 Hz into 6 complementary
- * sub-bands (<20, Winter, Autumn, Spring, Summer, >15000) with second-order
- * all-pass phase compensation so that summing all bands yields a flat 0 dB
- * magnitude response.
- *
- * Season switching smoothly crossfades the 4 season weights over 20 ms to
- * prevent clicks or filter-state discontinuities.
+ * Why TPT SVF + dual A/B slots:
+ * - TPT SVF stays unconditionally stable and click-free while dragging the
+ *   FREQ RANGE handles in real time.
+ * - Switching seasons crossfades smoothly between Slot A and Slot B over 25 ms
+ *   so jumping between distant frequency bands never causes sweeps or clicks.
+ * - Summing selected + outside yields AP2(low) * AP2(high) * input (exact 0 dB
+ *   flat magnitude response at all frequencies).
+ * - When Filter > 0%, an extra cascaded LR4 band-pass steepens the selected
+ *   band smoothly from 24 dB/oct up to 48 dB/oct at 100%.
  */
 class CrossoverBank
 {
 public:
     void prepare (double sampleRate, int numChannels)
     {
-        channels.assign (static_cast<size_t> (std::max (1, numChannels)), ChannelState {});
+        fs = std::max (8000.0, sampleRate);
+        const size_t chCount = static_cast<size_t> (std::max (1, numChannels));
+        channels.assign (chCount, ChannelState {});
 
-        updateCoefficients (sampleRate);
+        lowHzSmoothed.reset (fs, 0.025);
+        highHzSmoothed.reset (fs, 0.025);
+        lowHzSmoothed.setCurrentAndTargetValue (currentLowHz);
+        highHzSmoothed.setCurrentAndTargetValue (currentHighHz);
+
+        slotBlendSmoothed.reset (fs, 0.025);
+        slotBlendSmoothed.setCurrentAndTargetValue (0.0f); // 0 = Slot A, 1 = Slot B
+        activeSlot = 0;
+
+        steepBlendSmoothed.reset (fs, 0.020);
+        steepBlendSmoothed.setCurrentAndTargetValue (0.0f);
+
+        slotLowHz = { currentLowHz, currentLowHz };
+        slotHighHz = { currentHighHz, currentHighHz };
+
         reset();
-
-        for (int i = 0; i < 4; ++i)
-        {
-            seasonWeights[static_cast<size_t> (i)].reset (sampleRate, 0.020);
-            seasonWeights[static_cast<size_t> (i)].setCurrentAndTargetValue (i == activeSeason ? 1.0f : 0.0f);
-        }
     }
 
     void reset()
@@ -44,101 +56,91 @@ public:
             ch.reset();
     }
 
-    void setActiveSeason (int seasonIndex)
+    void setBand (int seasonIndex, float lowHz, float highHz)
     {
-        const int clamped = juce::jlimit (0, 3, seasonIndex);
-        if (clamped == activeSeason)
-            return;
+        const int clampedSeason = juce::jlimit (0, 3, seasonIndex);
+        const float safeLow = juce::jlimit (15.0f, static_cast<float> (0.42 * fs), lowHz);
+        const float safeHigh = juce::jlimit (safeLow + 20.0f, static_cast<float> (0.45 * fs), highHz);
 
-        activeSeason = clamped;
-        for (int i = 0; i < 4; ++i)
-            seasonWeights[static_cast<size_t> (i)].setTargetValue (i == activeSeason ? 1.0f : 0.0f);
-    }
-
-    /**
-     * Processes one sample for the given channel and outputs the active
-     * selected band and everything outside that band.
-     */
-    inline void processSample (int channel,
-                               float input,
-                               float& outSelected,
-                               float& outOutside,
-                               const std::array<float, 4>& weights) noexcept
-    {
-        auto& ch = channels[static_cast<size_t> (channel)];
-        const double x = static_cast<double> (input);
-
-        // Level 1: split at 800 Hz -> L (<800) and H (>800)
-        const double l800 = ch.lp800.process (x);
-        const double h800 = ch.hp800.process (x);
-
-        // Phase-align L and H across the 4 other crossover frequencies
-        const double lAligned = ch.ap15000_L.process (ch.ap3000_L.process (l800));
-        const double hAligned = ch.ap250_H.process (ch.ap20_H.process (h800));
-
-        // Level 2 (Low side): split at 250 Hz -> (<250) and Autumn (250-800)
-        const double l250 = ch.lp250.process (lAligned);
-        const double autumn = ch.ap20_Autumn.process (ch.hp250.process (lAligned));
-
-        // Level 3 (Low side): split at 20 Hz -> Sub (<20) and Winter (20-250)
-        const double sub = ch.lp20.process (l250);
-        const double winter = ch.hp20.process (l250);
-
-        // Level 2 (High side): split at 3000 Hz -> Spring (800-3000) and (>3000)
-        const double spring = ch.ap15000_Spring.process (ch.lp3000.process (hAligned));
-        const double h3000 = ch.hp3000.process (hAligned);
-
-        // Level 3 (High side): split at 15000 Hz -> Summer (3000-15000) and Air (>15000)
-        const double summer = ch.lp15000.process (h3000);
-        const double air = ch.hp15000.process (h3000);
-
-        const float fSub = static_cast<float> (sub);
-        const float fAir = static_cast<float> (air);
-        const std::array<float, 4> bands {{
-            static_cast<float> (winter),
-            static_cast<float> (autumn),
-            static_cast<float> (spring),
-            static_cast<float> (summer)
-        }};
-
-        float selected = 0.0f;
-        float outside = fSub + fAir;
-        for (size_t i = 0; i < 4; ++i)
+        if (clampedSeason != activeSeason)
         {
-            const float w = weights[i];
-            selected += w * bands[i];
-            outside += (1.0f - w) * bands[i];
+            // Crossfade to the other splitter slot so season switching never sweeps filters
+            activeSeason = clampedSeason;
+            activeSlot = 1 - activeSlot;
+
+            for (auto& ch : channels)
+                ch.slots[static_cast<size_t> (activeSlot)].reset();
+
+            slotLowHz[static_cast<size_t> (activeSlot)] = safeLow;
+            slotHighHz[static_cast<size_t> (activeSlot)] = safeHigh;
+            lowHzSmoothed.setCurrentAndTargetValue (safeLow);
+            highHzSmoothed.setCurrentAndTargetValue (safeHigh);
+
+            slotBlendSmoothed.setTargetValue (activeSlot == 0 ? 0.0f : 1.0f);
+        }
+        else
+        {
+            lowHzSmoothed.setTargetValue (safeLow);
+            highHzSmoothed.setTargetValue (safeHigh);
         }
 
-        outSelected = selected;
-        outOutside = outside;
+        currentLowHz = safeLow;
+        currentHighHz = safeHigh;
     }
 
-    /**
-     * Processes a full block into separate selected and outside buffers.
-     * Supports mono and stereo without allocating on the audio thread.
-     */
+    void setSteepFilterAmount (float normalizedFilter)
+    {
+        // Gradually engage extra 24 dB/oct steepness from 40% to 100% Filter
+        const float steep = juce::jlimit (0.0f, 1.0f, (normalizedFilter - 0.40f) / 0.60f);
+        steepBlendSmoothed.setTargetValue (steep);
+    }
+
     void processBlock (const juce::AudioBuffer<float>& input,
                        juce::AudioBuffer<float>& selectedBuffer,
                        juce::AudioBuffer<float>& outsideBuffer) noexcept
     {
-        const int numChannels = std::min (input.getNumChannels(), static_cast<int> (channels.size()));
+        const int numChannels = std::min ({
+            input.getNumChannels(),
+            selectedBuffer.getNumChannels(),
+            outsideBuffer.getNumChannels(),
+            static_cast<int> (channels.size())
+        });
         const int numSamples = input.getNumSamples();
+        if (numChannels <= 0 || numSamples <= 0)
+            return;
 
         for (int s = 0; s < numSamples; ++s)
         {
-            std::array<float, 4> w {{
-                seasonWeights[0].getNextValue(),
-                seasonWeights[1].getNextValue(),
-                seasonWeights[2].getNextValue(),
-                seasonWeights[3].getNextValue()
-            }};
+            const float activeLow = lowHzSmoothed.getNextValue();
+            const float activeHigh = highHzSmoothed.getNextValue();
+            slotLowHz[static_cast<size_t> (activeSlot)] = activeLow;
+            slotHighHz[static_cast<size_t> (activeSlot)] = activeHigh;
+
+            const float blendB = slotBlendSmoothed.getNextValue();
+            const float steepBlend = steepBlendSmoothed.getNextValue();
+
+            const bool runA = blendB < 0.9999f;
+            const bool runB = blendB > 0.0001f;
+
+            const auto coeffsA = runA ? computeCoeffs (slotLowHz[0], slotHighHz[0]) : PairCoeffs {};
+            const auto coeffsB = runB ? computeCoeffs (slotLowHz[1], slotHighHz[1]) : PairCoeffs {};
 
             for (int c = 0; c < numChannels; ++c)
             {
-                float sel = 0.0f;
-                float out = 0.0f;
-                processSample (c, input.getSample (c, s), sel, out, w);
+                const float x = input.getSample (c, s);
+                auto& ch = channels[static_cast<size_t> (c)];
+
+                float selA = 0.0f, outA = 0.0f;
+                float selB = 0.0f, outB = 0.0f;
+
+                if (runA)
+                    ch.slots[0].processSample (x, coeffsA, steepBlend, selA, outA);
+                if (runB)
+                    ch.slots[1].processSample (x, coeffsB, steepBlend, selB, outB);
+
+                const float sel = selA * (1.0f - blendB) + selB * blendB;
+                const float out = outA * (1.0f - blendB) + outB * blendB;
+
                 selectedBuffer.setSample (c, s, sel);
                 outsideBuffer.setSample (c, s, out);
             }
@@ -146,175 +148,163 @@ public:
     }
 
 private:
-    struct BiquadCoeffs
+    static constexpr double kSqrt2 = 1.41421356237309504880;
+
+    struct SvfCoeffs
     {
-        double b0 = 1.0, b1 = 0.0, b2 = 0.0;
-        double a1 = 0.0, a2 = 0.0;
+        double a1 = 0.0;
+        double a2 = 0.0;
+        double a3 = 0.0;
 
-        static BiquadCoeffs makeButterworthLP (double fs, double fc)
+        static SvfCoeffs makeButterworth (double fs, double fc) noexcept
         {
-            const double safeFc = std::min (fc, 0.45 * fs);
-            const double w0 = 2.0 * juce::MathConstants<double>::pi * safeFc / fs;
-            const double cosW0 = std::cos (w0);
-            const double alpha = std::sin (w0) / juce::MathConstants<double>::sqrt2;
-            const double a0 = 1.0 + alpha;
-
-            return {
-                (1.0 - cosW0) * 0.5 / a0,
-                (1.0 - cosW0) / a0,
-                (1.0 - cosW0) * 0.5 / a0,
-                (-2.0 * cosW0) / a0,
-                (1.0 - alpha) / a0
-            };
-        }
-
-        static BiquadCoeffs makeButterworthHP (double fs, double fc)
-        {
-            const double safeFc = std::min (fc, 0.45 * fs);
-            const double w0 = 2.0 * juce::MathConstants<double>::pi * safeFc / fs;
-            const double cosW0 = std::cos (w0);
-            const double alpha = std::sin (w0) / juce::MathConstants<double>::sqrt2;
-            const double a0 = 1.0 + alpha;
-
-            return {
-                (1.0 + cosW0) * 0.5 / a0,
-                -(1.0 + cosW0) / a0,
-                (1.0 + cosW0) * 0.5 / a0,
-                (-2.0 * cosW0) / a0,
-                (1.0 - alpha) / a0
-            };
-        }
-
-        static BiquadCoeffs makeButterworthAP (double fs, double fc)
-        {
-            const double safeFc = std::min (fc, 0.45 * fs);
-            const double w0 = 2.0 * juce::MathConstants<double>::pi * safeFc / fs;
-            const double cosW0 = std::cos (w0);
-            const double alpha = std::sin (w0) / juce::MathConstants<double>::sqrt2;
-            const double a0 = 1.0 + alpha;
-
-            return {
-                (1.0 - alpha) / a0,
-                (-2.0 * cosW0) / a0,
-                (1.0 + alpha) / a0,
-                (-2.0 * cosW0) / a0,
-                (1.0 - alpha) / a0
-            };
+            const double safeFc = std::clamp (fc, 10.0, 0.45 * fs);
+            const double g = std::tan (juce::MathConstants<double>::pi * safeFc / fs);
+            const double a1 = 1.0 / (1.0 + g * (g + kSqrt2));
+            const double a2 = g * a1;
+            const double a3 = g * a2;
+            return { a1, a2, a3 };
         }
     };
 
-    struct Biquad
+    struct PairCoeffs
     {
-        BiquadCoeffs coeffs;
-        double z1 = 0.0;
-        double z2 = 0.0;
+        SvfCoeffs low;
+        SvfCoeffs high;
+    };
 
-        void reset() noexcept { z1 = 0.0; z2 = 0.0; }
+    PairCoeffs computeCoeffs (float lowHz, float highHz) const noexcept
+    {
+        return {
+            SvfCoeffs::makeButterworth (fs, static_cast<double> (lowHz)),
+            SvfCoeffs::makeButterworth (fs, static_cast<double> (highHz))
+        };
+    }
 
-        inline double process (double x) noexcept
+    struct Svf
+    {
+        double ic1 = 0.0;
+        double ic2 = 0.0;
+
+        void reset() noexcept { ic1 = 0.0; ic2 = 0.0; }
+
+        inline double processLP (double x, const SvfCoeffs& c) noexcept
         {
-            const double y = coeffs.b0 * x + z1;
-            z1 = coeffs.b1 * x - coeffs.a1 * y + z2;
-            z2 = coeffs.b2 * x - coeffs.a2 * y;
-            return y;
+            const double v3 = x - ic2;
+            const double v1 = c.a1 * ic1 + c.a2 * v3;
+            const double v2 = ic2 + c.a2 * ic1 + c.a3 * v3;
+            ic1 = 2.0 * v1 - ic1;
+            ic2 = 2.0 * v2 - ic2;
+            return v2;
+        }
+
+        inline double processHP (double x, const SvfCoeffs& c) noexcept
+        {
+            const double v3 = x - ic2;
+            const double v1 = c.a1 * ic1 + c.a2 * v3;
+            const double v2 = ic2 + c.a2 * ic1 + c.a3 * v3;
+            ic1 = 2.0 * v1 - ic1;
+            ic2 = 2.0 * v2 - ic2;
+            return x - kSqrt2 * v1 - v2;
+        }
+
+        inline double processAP (double x, const SvfCoeffs& c) noexcept
+        {
+            const double v3 = x - ic2;
+            const double v1 = c.a1 * ic1 + c.a2 * v3;
+            const double v2 = ic2 + c.a2 * ic1 + c.a3 * v3;
+            ic1 = 2.0 * v1 - ic1;
+            ic2 = 2.0 * v2 - ic2;
+            return x - 2.0 * kSqrt2 * v1;
         }
     };
 
-    struct LR4Filter
+    struct LR4LP
     {
-        Biquad stage1;
-        Biquad stage2;
+        Svf s1, s2;
+        void reset() noexcept { s1.reset(); s2.reset(); }
+        inline double process (double x, const SvfCoeffs& c) noexcept { return s2.processLP (s1.processLP (x, c), c); }
+    };
 
-        void setCoeffs (const BiquadCoeffs& c) noexcept
-        {
-            stage1.coeffs = c;
-            stage2.coeffs = c;
-        }
+    struct LR4HP
+    {
+        Svf s1, s2;
+        void reset() noexcept { s1.reset(); s2.reset(); }
+        inline double process (double x, const SvfCoeffs& c) noexcept { return s2.processHP (s1.processHP (x, c), c); }
+    };
+
+    struct BandSlot
+    {
+        LR4LP lpHigh;
+        LR4HP hpHigh;
+        LR4LP lpLow;
+        LR4HP hpLow;
+        Svf apLow;
+
+        // Extra cascaded LR4 stages to steepen selected band at high Filter values (48 dB/oct)
+        LR4LP steepLpHigh;
+        LR4HP steepHpLow;
 
         void reset() noexcept
         {
-            stage1.reset();
-            stage2.reset();
+            lpHigh.reset();
+            hpHigh.reset();
+            lpLow.reset();
+            hpLow.reset();
+            apLow.reset();
+            steepLpHigh.reset();
+            steepHpLow.reset();
         }
 
-        inline double process (double x) noexcept
+        inline void processSample (float input,
+                                   const PairCoeffs& c,
+                                   float steepBlend,
+                                   float& outSelected,
+                                   float& outOutside) noexcept
         {
-            return stage2.process (stage1.process (x));
+            const double x = static_cast<double> (input);
+
+            const double belowHigh = lpHigh.process (x, c.high);
+            const double aboveHigh = hpHigh.process (x, c.high);
+
+            const double belowLow = lpLow.process (belowHigh, c.low);
+            const double selected24 = hpLow.process (belowHigh, c.low);
+            const double aboveHighAligned = apLow.processAP (aboveHigh, c.low);
+
+            // Always run steep stages so fading them in is click-free
+            const double selected48 = steepHpLow.process (steepLpHigh.process (selected24, c.high), c.low);
+            const double finalSel = selected24 + static_cast<double> (steepBlend) * (selected48 - selected24);
+
+            outSelected = static_cast<float> (finalSel);
+            outOutside = static_cast<float> (belowLow + aboveHighAligned);
         }
     };
 
     struct ChannelState
     {
-        LR4Filter lp800, hp800;
-        LR4Filter lp250, hp250;
-        LR4Filter lp20, hp20;
-        LR4Filter lp3000, hp3000;
-        LR4Filter lp15000, hp15000;
-
-        Biquad ap3000_L, ap15000_L;
-        Biquad ap20_H, ap250_H;
-        Biquad ap20_Autumn;
-        Biquad ap15000_Spring;
+        std::array<BandSlot, 2> slots;
 
         void reset() noexcept
         {
-            lp800.reset(); hp800.reset();
-            lp250.reset(); hp250.reset();
-            lp20.reset(); hp20.reset();
-            lp3000.reset(); hp3000.reset();
-            lp15000.reset(); hp15000.reset();
-            ap3000_L.reset(); ap15000_L.reset();
-            ap20_H.reset(); ap250_H.reset();
-            ap20_Autumn.reset();
-            ap15000_Spring.reset();
+            slots[0].reset();
+            slots[1].reset();
         }
     };
 
-    void updateCoefficients (double fs)
-    {
-        const auto lp20 = BiquadCoeffs::makeButterworthLP (fs, 20.0);
-        const auto hp20 = BiquadCoeffs::makeButterworthHP (fs, 20.0);
-        const auto ap20 = BiquadCoeffs::makeButterworthAP (fs, 20.0);
-
-        const auto lp250 = BiquadCoeffs::makeButterworthLP (fs, 250.0);
-        const auto hp250 = BiquadCoeffs::makeButterworthHP (fs, 250.0);
-        const auto ap250 = BiquadCoeffs::makeButterworthAP (fs, 250.0);
-
-        const auto lp800 = BiquadCoeffs::makeButterworthLP (fs, 800.0);
-        const auto hp800 = BiquadCoeffs::makeButterworthHP (fs, 800.0);
-
-        const auto lp3000 = BiquadCoeffs::makeButterworthLP (fs, 3000.0);
-        const auto hp3000 = BiquadCoeffs::makeButterworthHP (fs, 3000.0);
-        const auto ap3000 = BiquadCoeffs::makeButterworthAP (fs, 3000.0);
-
-        const auto lp15000 = BiquadCoeffs::makeButterworthLP (fs, 15000.0);
-        const auto hp15000 = BiquadCoeffs::makeButterworthHP (fs, 15000.0);
-        const auto ap15000 = BiquadCoeffs::makeButterworthAP (fs, 15000.0);
-
-        for (auto& ch : channels)
-        {
-            ch.lp800.setCoeffs (lp800);
-            ch.hp800.setCoeffs (hp800);
-            ch.lp250.setCoeffs (lp250);
-            ch.hp250.setCoeffs (hp250);
-            ch.lp20.setCoeffs (lp20);
-            ch.hp20.setCoeffs (hp20);
-            ch.lp3000.setCoeffs (lp3000);
-            ch.hp3000.setCoeffs (hp3000);
-            ch.lp15000.setCoeffs (lp15000);
-            ch.hp15000.setCoeffs (hp15000);
-
-            ch.ap3000_L.coeffs = ap3000;
-            ch.ap15000_L.coeffs = ap15000;
-            ch.ap20_H.coeffs = ap20;
-            ch.ap250_H.coeffs = ap250;
-            ch.ap20_Autumn.coeffs = ap20;
-            ch.ap15000_Spring.coeffs = ap15000;
-        }
-    }
-
+    double fs = 44100.0;
     int activeSeason = 0;
-    std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, 4> seasonWeights;
+    int activeSlot = 0;
+    float currentLowHz = 20.0f;
+    float currentHighHz = 250.0f;
+
+    std::array<float, 2> slotLowHz { 20.0f, 20.0f };
+    std::array<float, 2> slotHighHz { 250.0f, 250.0f };
+
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> lowHzSmoothed;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> highHzSmoothed;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> slotBlendSmoothed;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> steepBlendSmoothed;
+
     std::vector<ChannelState> channels;
 };
 
